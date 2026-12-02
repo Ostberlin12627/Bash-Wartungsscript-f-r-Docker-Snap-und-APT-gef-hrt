@@ -6,6 +6,9 @@
 #       Version: 0.8
 #       Bemerkung: Die Exitcodes sind in der README.md dokumentiert.
 #                  Mit sudo bash devpi.sh 2>&1 | sudo tee konsolenbericht.txt lässt sich das Programm debuggen.
+#                  Wird diese Datei unter /usr/local/bin abgelegt, 
+#                  kann sie in der Bash als Befehl genutzt werden als kann ausgeführt werden,
+#                  ohne das bash davor stehen muss.
 ####################################################################################################################
 
 #Vordefinierte Variable die, per Parameter  geändert werden können
