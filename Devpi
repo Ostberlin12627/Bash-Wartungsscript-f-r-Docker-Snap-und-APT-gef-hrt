@@ -1,0 +1,628 @@
+#!/bin/bash
+####################################################################################################################
+#       Titel: Devpi
+#       Autor: David Würzberg
+#       Datum: 30.11.26
+#       Version: 0.8
+#       Bemerkung: Die Exitcodes sind in der README.md dokumentiert.
+#                  Mit sudo bash devpi.sh 2>&1 | sudo tee konsolenbericht.txt lässt sich das Programm debuggen.
+####################################################################################################################
+
+#Vordefinierte Variable die, per Parameter  geändert werden können
+vorlagen="/var/scripte/devpi"
+quellliste="$vorlagen/requiments-test.txt"
+schwachstellenbericht="$vorlagen/bericht.txt"
+ausgabelist="$vorlagen/geprueft.txt"
+originalvorlage="$vorlagen/Orginale/geprueft.org"
+dockerpfad="/opt/docker"
+nginxlogzeitraum="alle"
+
+function hilfe () {
+echo "Aufruf: bash devpi [OPTION...]"
+echo " -z        ZEITRAUM        Wie alt dürfen die Logs maximal sein? Beispiel: 24h oder alle"
+echo " -q        DATEI           Wo liegt die Liste die geprüft werden soll?"
+echo " -a        DATEI           Wo soll die Ausgabe abgelegt werden?"
+echo " -b        DATEI           Wo soll der Bericht abgelegt werden?"
+echo " -d        Pfad            In welchen Ordner ist die Docker Compose abgelegt?"
+echo " -h                        Verfügbare Optionen anzeigen."
+}
+
+# Steht -h an erster Stelle, Hilfe anzeigen und das Skript beenden.
+if [[ "$1" == -h ]]; then
+        hilfe
+        exit 0
+fi
+
+# Angegebene Optionen überschreiben die jeweiligen Standardwerte.
+# Ein Doppelpunkt in der Optionsliste bedeutet, dass die Option einen Wert erwartet.
+# getopts legt den Wert der aktuellen Option in OPTARG ab.
+# Bei -z 24h enthält OPTARG den Wert 24h.
+while getopts "d:z:q:a:b:" option; do
+        case "$option" in
+          z)
+            nginxlogzeitraum="$OPTARG"
+            ;;
+          q)
+            quellliste="$OPTARG"
+            ;;
+          a)
+            ausgabelist="$OPTARG"
+            ;;
+          b)
+            schwachstellenbericht="$OPTARG"
+            ;;
+          d)
+            dockerpfad="$OPTARG"
+            ;;
+          \?)
+            exit 2
+            ;;
+        esac
+done
+
+# Einstellungen
+# Name des DevPI-Containers (Docker) und Benutzer, der das Skript ausführen darf.
+container="devpi"
+berechtigter_benutzer="root"
+
+# Programmsteuerung
+# Zustand 0 startet den Ablauf mit dem Startbericht.
+# Fehlerdetails werden beim Auftreten eines Fehlers gesetzt.
+# Das Muster prüft das Format der Paketeinträge, z. B. colorama==0.4.6.
+programmzustand=0
+fehlerdetail=""
+paketmuster='^[a-zA-Z0-9._-]+==[a-zA-Z0-9.!+_-]+$'
+
+# Bei neu angelegten Dateien und Verzeichnissen bleiben Gruppen- und Fremdrechte gesperrt.
+umask 077
+
+# Benutzerprüfung
+# Abbruchmeldung nur an einen vorhandenen regulären Bericht anhängen.
+# Symbolische Links werden dabei übersprungen.
+aktueller_benutzer="$(id -un)"
+if [[ "$aktueller_benutzer" != "$berechtigter_benutzer" ]]; then
+    meldung="[ABBRUCH] $(date '+%d.%m.%Y %H:%M:%S') - Fehlende Berechtigung: $aktueller_benutzer"
+    echo "$meldung" >&2
+    if [[ -f "$schwachstellenbericht" && ! -L "$schwachstellenbericht" ]]; then
+        echo "$meldung" >> "$schwachstellenbericht"
+    fi
+    exit 20
+fi
+
+# ==================================================
+# Systemprüfung
+# ==================================================
+
+# Prüft, ob pip-audit im DevPI-Container ausführbar ist.
+# Versionsausgabe und Fehlermeldungen landen beide in fehlerdetail (2>&1).
+# Bei Erfolg wechselt das Hauptprogramm zu Zustand 2 (Dateiprüfung).
+function systempruefung {
+    echo "[DEBUG] Systemprüfung gestartet"
+    if fehlerdetail=$(docker exec "$container" pip-audit --version 2>&1); then
+        echo "$fehlerdetail"
+        echo "[DEBUG] Systemprüfung erfolgreich"
+        return 2
+    fi
+    return 21
+}
+
+# ==================================================
+# Dateiprüfung
+# ==================================================
+
+# Prüft die benötigten Dateien und setzt ihre Rechte auf 600.
+# Fehlt der Bericht, wird er leer angelegt.
+# Fehlt die Ergebnisliste, wird sie aus der Originalvorlage (.org) kopiert.
+function dateipruefung {
+    echo "[DEBUG] Dateiprüfung gestartet"
+    local dateiliste=(
+        "$schwachstellenbericht"
+        "$quellliste"
+        "$originalvorlage"
+        "$ausgabelist"
+    )
+    local zaehler=0
+    local datei
+    while [[ "$zaehler" -lt "${#dateiliste[@]}" ]]; do
+        datei="${dateiliste[$zaehler]}"
+        fehlerdetail="$datei"
+        echo "[DEBUG] Prüfe Datei: $datei"
+        if [[ -L "$datei" || ( -e "$datei" && ! -f "$datei" ) ]]; then
+            return 23
+        fi
+        if [[ ! -f "$datei" ]]; then
+            case "$datei" in
+                "$schwachstellenbericht")
+                    touch -- "$datei" || return 24
+                    ;;
+                "$ausgabelist")
+                    cp -- "$originalvorlage" "$datei" || return 24
+                    ;;
+                *)
+                    return 22
+                    ;;
+            esac
+        fi
+        [[ -O "$datei" ]] || return 23
+        chmod 600 -- "$datei" || return 23
+        [[ -r "$datei" && -w "$datei" ]] || return 23
+        zaehler=$((zaehler + 1))
+    done
+    return 3
+}
+
+# ==================================================
+# Prüfung auf vorhandene Einträge
+# ==================================================
+
+# Sucht einen exakten Paketeintrag (z. B. colorama==0.4.6) in der übergebenen Datei.
+# Rückgabewerte: 1 = gefunden, 0 = nicht gefunden, 25 = Suchfehler.
+function bereitsvorhanden {
+    local paket="$1"
+    local datei="$2"
+    grep -Fx -- "$paket" "$datei" > /dev/null
+    case $? in
+        0)
+            return 1
+            ;;
+        1)
+            return 0
+            ;;
+        *)
+            fehlerdetail="$paket in $datei"
+            return 25
+            ;;
+    esac
+}
+
+# ==================================================
+# Eintrag in die Ergebnisliste
+# ==================================================
+
+# Fügt einen Eintrag im Format paket==version direkt unter der gewählten Überschrift ein.
+# Der Bereich muss zulässig sein und seine Überschrift genau einmal vorkommen.
+function listeneintrag {
+    local paket="$1"
+    local bereich="$2"
+    fehlerdetail="$paket -> [$bereich]"
+    case "$bereich" in
+        Whitelist|Blacklist|Alternativen)
+            ;;
+        *)
+            return 27
+            ;;
+    esac
+    [[ "$paket" =~ $paketmuster ]] || return 27
+    [[ "$(grep -Fxc -- "[$bereich]" "$ausgabelist")" == "1" ]] || return 27
+    sed -i "/^\[$bereich\]$/a $paket" "$ausgabelist" || return 27
+    echo "[DEBUG] $paket in [$bereich] eingetragen"
+    return 0
+}
+
+# ==================================================
+# Berichtsausgabe
+# ==================================================
+
+# Hängt die übergebene Überschrift und den Inhalt mit Zeitstempel an den Bericht an.
+# Symbolische Links und andere ungeeignete Dateitypen führen zum Abbruch.
+# Bei einem vorhandenen Bericht prüft die Funktion den Eigentümer und setzt die Rechte auf 600.
+
+function ausgabe_bericht {
+    local ueberschrift="$1"
+    local inhalt="$2"
+    if [[ -L "$schwachstellenbericht" || ( -e "$schwachstellenbericht" && ! -f "$schwachstellenbericht" ) ]]; then
+        return 28
+    fi
+    if [[ -f "$schwachstellenbericht" ]]; then
+        [[ -O "$schwachstellenbericht" ]] || return 28
+        chmod 600 -- "$schwachstellenbericht" || return 28
+    fi
+    printf '\n[%s] %s\n%s\n' \
+        "$(date '+%d.%m.%Y %H:%M:%S')" \
+        "$ueberschrift" "$inhalt" >> "$schwachstellenbericht" || return 28
+    echo "[DEBUG] Bericht ergänzt: $ueberschrift"
+    return 0
+}
+
+# ==================================================
+# Nginx-Logauswertung
+# ==================================================
+
+# Liest die Nginx-Logs über Docker Compose für den gewählten Zeitraum.
+# Hängt erfolgreiche Wheel-Downloads und die erfassten Paketabfragen an den gemeinsamen Bericht an.
+
+function nginxlogauswertung {
+    echo "[DEBUG] Nginx-Logauswertung gestartet"
+    local nginxlogs downloads abfragen berichtinhalt
+
+    # Zeitraum der Logauswertung festlegen
+    case "$nginxlogzeitraum" in
+        alle)
+            nginxlogs=$(cd "$dockerpfad" && docker compose logs nginx 2>&1) || {
+                fehlerdetail="$dockerpfad: $nginxlogs"
+                return 31
+            }
+            ;;
+        *)
+            nginxlogs=$(cd "$dockerpfad" && docker compose logs --since "$nginxlogzeitraum" nginx 2>&1) || {
+                fehlerdetail="$dockerpfad: $nginxlogs"
+                return 31
+            }
+            ;;
+    esac
+
+    # Downloads auswerten
+    fehlerdetail="Nginx-Downloads"
+    downloads=$(awk '/\.whl/ {
+        gsub(/^\[/,"",$6);
+        n=split($9,p,"/");
+        if ($11=="200" || $11=="206")
+            print $6, $3, $5, "Download", p[2] "/" p[3], p[n]
+    }' <<< "$nginxlogs") || return 31
+
+    # Paketabfragen auswerten
+    fehlerdetail="Nginx-Paketabfragen"
+    abfragen=$(awk '/\/\+simple\// {
+        gsub(/^\[/,"",$6);
+        split($9,p,"/");
+        aktion="Abfrage-" $11;
+        if ($11=="200") aktion="Abfrage-Zugelassen (200)";
+        else if ($11=="401") aktion="Abfrage-Abgelehnt (401)";
+        else if ($11=="403") aktion="Abfrage-Abgelehnt (403)";
+        else if ($11=="404") aktion="Abfrage-Abgelehnt (404)";
+        if (p[5] != "pip" && (p[3] == "AbteilungA" || p[3] == "AbteilungB"))
+            print $6, $3, $5, aktion, p[2] "/" p[3], p[5]
+    }' <<< "$nginxlogs") || return 31
+
+    # Ergebnisse in den gemeinsamen Bericht schreiben
+    printf -v berichtinhalt 'Zeitraum: %s\n\nDownloads\n%s\n\nAbfragen\n%s' \
+        "$nginxlogzeitraum" "$downloads" "$abfragen"
+    ausgabe_bericht "Nginx-Logauswertung" "$berichtinhalt" || return $?
+    echo "$berichtinhalt"
+    echo "[DEBUG] Nginx-Logauswertung abgeschlossen"
+    return 4
+}
+
+# ==================================================
+# Paketprüfung einschließlich Alternativen
+# ==================================================
+
+# Liest Paketversionen im Format paket==version aus der Quellliste.
+# Die äußere Schleife wählt das ursprüngliche Paket. Die innere Schleife prüft
+# zuerst diese Version und danach gegebenenfalls die vorgeschlagenen Alternativen.
+# Bereits in der Ergebnisliste erfasste Versionen werden übersprungen.
+# pip-audit prüft im DevPI-Container jeweils die konkrete Version ohne Abhängigkeiten.
+#
+# Versionen ohne bekannte Schwachstellen landen je nach Herkunft unter
+# [Whitelist] oder [Alternativen]. Bestätigte Funde werden im Bericht festgehalten.
+# Bei einem Fund im ursprünglichen Paket ergänzt die Funktion die vom Audit
+# genannten Fix-Versionen zur Prüfliste. Nach deren Prüfung trägt sie das
+# ursprüngliche Paket in [Blacklist] ein. Verwundbare Alternativen landen dort ebenfalls.
+# Die Einträge sind Prüfergebnisse. Die Freigabe in DevPI erfolgt manuell.
+
+function paketpruefung {
+    echo "[DEBUG] Paketprüfung gestartet"
+
+    local pakete=() pruefliste=() alternativen=()
+    local zaehler=0 pruefzaehler
+    local original paket bereich original_schwach
+    local audit_ausgabe auditstatus alternativausgabe
+
+    fehlerdetail="$quellliste"
+    mapfile -t pakete < "$quellliste" || return 23
+
+    while [[ "$zaehler" -lt "${#pakete[@]}" ]]; do
+
+        original="${pakete[$zaehler]}"
+        zaehler=$((zaehler + 1))
+        pruefliste=("$original")
+        pruefzaehler=0
+        original_schwach=0
+
+        while [[ "$pruefzaehler" -lt "${#pruefliste[@]}" ]]; do
+            paket="${pruefliste[$pruefzaehler]}"
+            if [[ "$pruefzaehler" -eq 0 ]]; then
+                bereich="Whitelist"
+            else
+                bereich="Alternativen"
+            fi
+            pruefzaehler=$((pruefzaehler + 1))
+            [[ -z "$paket" ]] && continue
+            fehlerdetail="$paket"
+            [[ "$paket" =~ $paketmuster ]] || return 26
+
+            # Ursprüngliche Pakete nicht als Alternativen behandeln
+            if [[ "$bereich" == "Alternativen" ]]; then
+                bereitsvorhanden "$paket" "$quellliste"
+                case $? in
+                    0) ;;
+                    1) continue ;;
+                    *) return 25 ;;
+                esac
+            fi
+
+            # Bereits geprüfte Pakete überspringen
+            bereitsvorhanden "$paket" "$ausgabelist"
+            case $? in
+                0) ;;
+                1) continue ;;
+                *) return 25 ;;
+            esac
+            echo "[DEBUG] Prüfe $paket"
+
+            # Audit durchführen und Ausgabe speichern
+            audit_ausgabe=$(docker exec "$container" sh -c '
+                umask 077
+                datei=$(mktemp) || exit 2
+                trap "rm -f -- \"$datei\"" EXIT
+                printf "%s\n" "$1" > "$datei" &&
+                pip-audit --strict --no-deps -r "$datei"
+            ' sh "$paket" 2>&1)
+            auditstatus=$?
+            fehlerdetail="$paket (Audit-Rückgabewert: $auditstatus): $audit_ausgabe"
+            echo "$audit_ausgabe"
+
+            # Audit-Ergebnis auswerten
+            case "$auditstatus" in
+                0)
+                    grep -Fxq "No known vulnerabilities found" \
+                        <<< "$audit_ausgabe" || return 26
+                    listeneintrag "$paket" "$bereich" || return $?
+                    ;;
+
+                1)
+                    grep -Eq '^Found [1-9][0-9]* known vulnerabilit(y|ies) in ' \
+                        <<< "$audit_ausgabe" || return 26
+                    grep -Eq '^Name[[:space:]]+Version[[:space:]]+ID' \
+                        <<< "$audit_ausgabe" || return 26
+                    ausgabe_bericht "Schwachstellen von $paket" \
+                        "$audit_ausgabe" || return $?
+
+                    # Alternativen nur bei ursprünglichen Paketen ermitteln
+                    if [[ "$bereich" == "Whitelist" ]]; then
+                        original_schwach=1
+                        alternativausgabe=$(awk '
+                            /^Name[[:space:]]+Version[[:space:]]+ID/ {
+                                tabelle=1
+                                next
+                            }
+                            tabelle && NF==4 && $1 ~ /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/ {
+                                anzahl=split($4, versionen, ",")
+
+                                for(i=1; i<=anzahl; i++)
+                                    if(versionen[i] ~ /^[a-zA-Z0-9.!+_-]+$/)
+                                        print $1 "==" versionen[i]
+                            }
+                        ' <<< "$audit_ausgabe") || return 26
+
+                        if [[ -n "$alternativausgabe" ]]; then
+                            mapfile -t alternativen <<< "$alternativausgabe"
+                            pruefliste+=("${alternativen[@]}")
+                        fi
+                    else
+                        listeneintrag "$paket" "Blacklist" || return $?
+                    fi
+                    ;;
+                *)
+                    return 26
+                    ;;
+            esac
+        done
+
+        # Ursprüngliches Paket nach Abschluss seiner Alternativen eintragen
+        if [[ "$original_schwach" -eq 1 ]]; then
+            listeneintrag "$original" "Blacklist" || return $?
+        fi
+
+    done
+    echo "[DEBUG] Paketprüfung abgeschlossen"
+    return 5
+}
+
+# ==================================================
+# Listensortierung und Entfernung doppelter Einträge
+# ==================================================
+
+function listensortierung {
+    echo "[DEBUG] Listensortierung gestartet"
+
+    local bereiche=("Whitelist" "Blacklist" "Alternativen")
+    local bereich tempdatei
+
+    fehlerdetail="$ausgabelist"
+    tempdatei=$(mktemp "${ausgabelist}.XXXXXX") || return 29
+
+# Erst alle Bereiche in der temporären Datei sortieren.
+# Die Ergebnisliste erst nach erfolgreicher Verarbeitung ersetzen.
+    if ! (
+        set -o pipefail
+        for bereich in "${bereiche[@]}"; do
+            printf '[%s]\n' "$bereich" || exit 1
+            awk -v bereich="$bereich" '
+                /^\[.*\]$/ {
+                    aktiv=($0=="[" bereich "]")
+                    if(aktiv) anzahl++
+                    next
+                }
+                aktiv && NF {print}
+                END {
+                    if(anzahl!=1) exit 1
+                }
+            ' "$ausgabelist" | sort -u || exit 1
+            printf '\n' || exit 1
+        done
+
+    ) > "$tempdatei"; then
+        rm -f -- "$tempdatei"
+        return 29
+    fi
+    mv -- "$tempdatei" "$ausgabelist" || {
+        rm -f -- "$tempdatei"
+        return 29
+    }
+    return 6
+}
+
+# ==================================================
+# Fehlerbehandlung
+# ==================================================
+
+# Gibt die zum Fehlercode passende Meldung mit Fehlerdetails auf stderr aus.
+# Protokolliert den Fehler zusätzlich im Bericht. Bei Code 28 entfällt
+# der Schreibversuch, weil das Schreiben des Berichts bereits fehlgeschlagen ist.
+
+function fehlerbehandlung {
+    local fehlercode="$1"
+    local fehlermeldung
+
+    case "$fehlercode" in
+
+        20) fehlermeldung="Fehlende Benutzerberechtigung" ;;
+        21) fehlermeldung="Systemprüfung fehlgeschlagen" ;;
+        22) fehlermeldung="Benötigte Datei fehlt" ;;
+        23) fehlermeldung="Dateiprüfung fehlgeschlagen" ;;
+        24) fehlermeldung="Datei konnte nicht erstellt werden" ;;
+        25) fehlermeldung="Paketsuche fehlgeschlagen" ;;
+        26) fehlermeldung="Paketprüfung fehlgeschlagen" ;;
+        27) fehlermeldung="Listeneintrag fehlgeschlagen" ;;
+        28) fehlermeldung="Bericht konnte nicht geschrieben werden" ;;
+        29) fehlermeldung="Listensortierung fehlgeschlagen" ;;
+        30) fehlermeldung="Unbekannter Programmzustand" ;;
+        31) fehlermeldung="Nginx-Logauswertung fehlgeschlagen" ;;
+         *) fehlermeldung="Unbekannter Fehler" ;;
+    esac
+    echo "[FEHLER $fehlercode] $fehlermeldung: $fehlerdetail" >&2
+    if [[ "$fehlercode" -ne 28 ]]; then
+        ausgabe_bericht "FEHLER $fehlercode" \
+            "$fehlermeldung: $fehlerdetail" ||
+            echo "[FEHLER] Protokollierung fehlgeschlagen" >&2
+    fi
+    return "$fehlercode"
+}
+
+# ==================================================
+# Abschlussbericht
+# ==================================================
+
+# Zählt die Einträge in Whitelist, Blacklist und Alternativen.
+# Schreibt die Anzahl je Bereich und die Gesamtzahl in den Abschlussbericht.
+
+function abschluss {
+    echo "[DEBUG] Abschlussbericht wird erstellt"
+    local zusammenfassung
+    fehlerdetail="$ausgabelist"
+    zusammenfassung=$(awk '
+        /^\[Whitelist\]$/    {bereich=1; next}
+        /^\[Blacklist\]$/    {bereich=2; next}
+        /^\[Alternativen\]$/ {bereich=3; next}
+        NF && bereich==1 {whitelist++}
+        NF && bereich==2 {blacklist++}
+        NF && bereich==3 {alternativen++}
+        END {
+            printf "Whitelist: %d\n", whitelist
+            printf "Blacklist: %d\n", blacklist
+            printf "Alternativen: %d\n", alternativen
+            printf "Gesamteinträge: %d\n", whitelist+blacklist+alternativen
+        }
+    ' "$ausgabelist") || return 23
+
+    ausgabe_bericht "Programm erfolgreich abgeschlossen" \
+        "$zusammenfassung" || return 28
+    echo "$zusammenfassung"
+    echo "[DEBUG] Programm erfolgreich abgeschlossen"
+    return 9
+}
+
+# ==================================================
+# Hauptprogramm
+# ==================================================
+
+# Führt den zum aktuellen Programmzustand gehörenden Schritt aus
+# und speichert dessen Rückgabewert in ergebnis.
+# Die Schleife endet, sobald Zustand 9 erreicht ist.
+
+declare -A fehlerzaehler
+wiederholungsversuch=0
+
+while [[ "$programmzustand" -ne 9 ]]; do
+    echo "[DEBUG] Programmzustand: $programmzustand"
+    fehlerdetail="Programmzustand $programmzustand"
+    case "$programmzustand" in
+        0)
+            ausgabe_bericht "Programmstart" "Paketprüfung gestartet"
+            ergebnis=$?
+            if [[ "$ergebnis" -eq 0 ]]; then
+                ergebnis=1
+            fi
+            ;;
+        1)
+            systempruefung
+            ergebnis=$?
+            ;;
+        2)
+            dateipruefung
+            ergebnis=$?
+            ;;
+        3)
+            nginxlogauswertung
+            ergebnis=$?
+            ;;
+        4)
+            paketpruefung
+            ergebnis=$?
+            ;;
+        5)
+            listensortierung
+            ergebnis=$?
+            ;;
+        6)
+            abschluss
+            ergebnis=$?
+            ;;
+        *)
+            ergebnis=30
+            ;;
+    esac
+
+    # Fehlerbehandlung
+
+    # Werte ab 20 sind Fehlercodes und werden pro Code gezählt.
+    # Beim ersten Auftreten bleibt der Zustand gleich, damit der Schritt erneut läuft.
+    # Tritt derselbe Fehlercode im selben Skriptlauf erneut auf, endet das Skript mit diesem Code.
+    # Bei Erfolg wird ein gelungener Wiederholungsversuch protokolliert
+    # und der nächste Programmzustand aus ergebnis übernommen.
+
+    if [[ "$ergebnis" -ge 20 ]]; then
+        fehlerzaehler[$ergebnis]=$(( ${fehlerzaehler[$ergebnis]:-0} + 1 ))
+        fehlerbehandlung "$ergebnis"
+
+        if [[ "${fehlerzaehler[$ergebnis]}" -eq 1 ]]; then
+            wiederholungsversuch=1
+            meldung="Programmzustand $programmzustand wird erneut ausgeführt (Fehler $ergebnis, Auftreten 1)"
+            echo "[DEBUG] $meldung"
+            if [[ "$ergebnis" -ne 28 ]]; then
+                ausgabe_bericht "Wiederholungsversuch" "$meldung" ||
+                    echo "[FEHLER] Protokollierung fehlgeschlagen" >&2
+            fi
+        else
+            meldung="Programmabbruch nach wiederholtem Fehler $ergebnis"
+            echo "[ABBRUCH] $meldung" >&2
+            if [[ "$ergebnis" -ne 28 ]]; then
+                ausgabe_bericht "Programmabbruch" "$meldung" ||
+                    echo "[FEHLER] Protokollierung fehlgeschlagen" >&2
+            fi
+            exit "$ergebnis"
+        fi
+    else
+        if [[ "$wiederholungsversuch" -eq 1 ]]; then
+            echo "[DEBUG] Wiederholungsversuch erfolgreich"
+            ausgabe_bericht "Wiederholungsversuch erfolgreich" \
+                "Programmzustand $programmzustand abgeschlossen" ||
+                echo "[FEHLER] Protokollierung fehlgeschlagen" >&2
+        fi
+        wiederholungsversuch=0
+        programmzustand="$ergebnis"
+    fi
+done
+
+exit 0
