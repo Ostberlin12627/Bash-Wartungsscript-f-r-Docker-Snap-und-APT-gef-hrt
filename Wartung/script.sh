@@ -32,6 +32,36 @@ dockerpfade=(
 systemlog="$pfad/systemlogs${datum}.log"
 pfadlog="$pfad/logs${datum}.log"
 
+function hilfe () {
+echo ""
+echo "Aufruf: bash update [OPTION...]"
+echo " -s        PFAD            In Welchen Ordner sollen die Logs erstellt werden?"
+echo " -d        DATEI           Angabe zur YAML Datei für die Eine Wartung durchgeführt werden soll.
+                                 Angaben Meherer Pfade Möglich durch mehrfach nutzung von -d"
+echo " -h                        Anzeige der Hilfe"
+echo ""
+}
+
+if [[ "$1" == -h ]]; then
+        hilfe
+        exit 0
+fi
+
+
+while getopts "s:d:h" option; do
+        case "$option" in
+          s)
+                systemlog="$OPTARG"
+                ;;
+          d)
+                dockerpfad="$OPTARG"#
+                ;;
+         \?)
+                exit 2
+                ;;
+        esac
+done
+
 if [[ "$EUID" -ne 0 ]]; then
     echo "Systemakuallisierung wurde, auf grund fehlender Rechte nicht durchgeführt!"
     exit 1
