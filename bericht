@@ -1,5 +1,6 @@
 #!/bin/bash
 # wird diese Datei unter /usr/local/bin abgelegt, 
 # kann sie in der Bash als Befehl genutzt werden als kann ausgeführt werden ohne das bash davor stehen muss.
+# Pfade müssen vor dem Ausführen Angepasst werden
 ptyxis --tab --title="Bericht Live" -- sudo tail -F /var/scripte/devpi/bericht.txt
 ptyxis --tab --title="Konsolenbericht Live" -- sudo tail -F /var/scripte/devpi/konsolenbericht.txt
