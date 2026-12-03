@@ -54,7 +54,7 @@ while getopts "s:d:h" option; do
                 systemlog="$OPTARG"
                 ;;
           d)
-                dockerpfad+=("$OPTARG")
+                dockerpfade+=("$OPTARG")
                 ;;
          \?)
                 exit 2
