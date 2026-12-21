@@ -350,17 +350,9 @@ else
     fi
 fi
 
-if [[ -f "$systemlog" && -f "$pfadlog" ]]; then
-
-    if ! echo "Wartungsprotokolle vom Testnotebook" | \
-        mutt -s "Systemwartung $datum" \
-        -a "$systemlog" "$pfadlog" \
-        -- admin@test.local; then
-        echo "Fehler: E-Mail-Versand fehlgeschlagen." >&2
-        ergebnis=1
-    fi
-else
+if [[ ! -f "$systemlog" || ! -f "$pfadlog" ]]; then
     echo "Fehler: Mindestens eine Logdatei fehlt." >&2
     ergebnis=1
 fi
+
 exit "$ergebnis"
