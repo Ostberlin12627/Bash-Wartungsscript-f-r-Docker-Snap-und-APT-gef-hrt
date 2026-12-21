@@ -21,3 +21,5 @@ Damit `script.sh` ordnungsgemäß funktioniert, müssen die Rechte an der Datei 
 Bei `systemscript_mit_Menu.sh` reicht es aus, die Datei ausführbar zu machen.
 
 `chmod +x systemscript_mit_Menu.sh`
+
+Sollte die lokale Emailversand Methode genutzt werden, ist die letzte verion vom 21.12.2026	07:17 Uhr.
