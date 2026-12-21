@@ -29,9 +29,6 @@ dockerpfade=(
      "/opt/docker/compose.yaml"
 )
 
-systemlog="$pfad/systemlogs${datum}.log"
-pfadlog="$pfad/logs${datum}.log"
-
 function hilfe () {
 echo ""
 echo "Aufruf: bash update [OPTION...]"
@@ -48,10 +45,10 @@ if [[ "$1" == -h ]]; then
 fi
 
 
-while getopts "s:d:h" option; do
+while getopts "s:d:" option; do
         case "$option" in
           s)
-                systemlog="$OPTARG"
+                pfad="$OPTARG"
                 ;;
           d)
                 dockerpfade+=("$OPTARG")
@@ -61,6 +58,9 @@ while getopts "s:d:h" option; do
                 ;;
         esac
 done
+
+systemlog="$pfad/systemlogs${datum}.log"
+pfadlog="$pfad/logs${datum}.log"
 
 if [[ "$EUID" -ne 0 ]]; then
     echo "Systemakuallisierung wurde, auf grund fehlender Rechte nicht durchgeführt!"
